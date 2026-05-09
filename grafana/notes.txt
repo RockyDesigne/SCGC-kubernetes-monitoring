@@ -1,0 +1,5 @@
+helm install grafana grafana-community/grafana -n monitoring
+
+pass: WuZGkUZTseep6UTjBNkBeN3MsFxQk9D3P8J0v4NC
+
+kubectl get secret --namespace monitoring grafana -o jsonpath="{.data.admin-password}" | base64 --decode ; echo

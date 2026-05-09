@@ -1,0 +1,327 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\graphicspath{{screenshots/}}
+
+\title{Proposed Solution - horia.banica}
+\author{Horia Alexandru Banica}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{Overview}
+
+This report presents the solution implemented for the SCGC homework project \emph{Monitoring applications in Kubernetes}. The deployed stack contains:
+
+\begin{itemize}
+  \item an Nginx application exposed through a Kubernetes \texttt{NodePort} service;
+  \item an \texttt{nginx-prometheus-exporter} instance that converts the Nginx
+  \texttt{stub\_status} output to Prometheus metrics;
+  \item a Prometheus deployment used to scrape the exporter;
+  \item a Grafana deployment used to visualize the collected metrics.
+\end{itemize}
+
+The implementation was deployed on the faculty VM, using the nested \texttt{lab-kubernetes} virtual machine and a single-node \texttt{kind} cluster, as requested in the assignment.
+
+\section{Task 0 - Setup}
+
+The initial environment was created on a faculty VM based on the SCGC template. The homework archive was downloaded, extracted, and the nested VMs were started with:
+
+\begin{verbatim}
+cd ~/work
+wget https://repository.grid.pub.ro/cs/scgc/laboratoare/homework-project.zip
+unzip homework-project.zip
+bash runvm.sh
+\end{verbatim}
+
+I tried to resize the disk inside the nested Kubernetes VM using:
+
+\begin{verbatim}
+sudo growpart /dev/sda 2
+sudo resize2fs /dev/sda2
+\end{verbatim}
+
+That did not work. But I saw a solution posted by a fellow colleague on moodle:
+
+I stopped my nested student VM, resized the image then started again:
+
+\begin{verbatim}
+qemu-img resize lab-kubernetes/lab-kubernetes.qcow2 16G
+bash runvm.sh
+\end{verbatim}
+That fixed it.
+After that, I connected to the \texttt{lab-kubernetes} VM as user \texttt{student} and created a single-node \texttt{kind} cluster.
+
+\section{Task 1 - Nginx Deployment and Metrics Endpoint}
+
+The Nginx application was deployed in Kubernetes using the manifests from the \path{nginx-deployment/} directory:
+
+\begin{itemize}
+  \item \path{nginx-html.yaml} stores the custom \texttt{index.html};
+  \item \path{nginx-config.yaml} stores the Nginx configuration;
+  \item \path{nginx-deployment.yaml} creates the deployment and mounts the nginx config and the html we serve as volumes;
+  \item \path{nginx-service.yaml} exposes the service externally.
+\end{itemize}
+
+Deployment commands:
+
+\begin{verbatim}
+kubectl apply -f nginx-deployment/nginx-html.yaml
+kubectl apply -f nginx-deployment/nginx-config.yaml
+kubectl apply -f nginx-deployment/nginx-deployment.yaml
+kubectl apply -f nginx-deployment/nginx-service.yaml
+\end{verbatim}
+
+The application serves HTML content on port \texttt{80} and exposes the Nginx \texttt{stub\_status} endpoint on port \texttt{8080}, path \texttt{/metrics}. The Kubernetes service exposes these as:
+
+\begin{itemize}
+  \item \texttt{30080} for the web page;
+  \item \texttt{30088} for the metrics endpoint.
+\end{itemize}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{task1.png}
+  \caption{Validation of the Nginx application endpoint on port 30080 and the metrics endpoint on port 30088.}
+\end{figure}
+
+\section{Task 2 - Nginx Prometheus Exporter}
+
+The exporter was deployed using the manifests from \path{nginx-prometheus-exporter/}. It scrapes the internal Nginx metrics endpoint at:
+
+\begin{verbatim}
+http://nginx:8080/metrics
+\end{verbatim}
+
+Deployment commands:
+
+\begin{verbatim}
+kubectl apply -f \
+  nginx-prometheus-exporter/nginx-prometheus-exporter-deployment.yaml
+kubectl apply -f \
+  nginx-prometheus-exporter/nginx-prometheus-exporter-service.yaml
+\end{verbatim}
+
+The service created for the exporter is named \texttt{promexporter} and exposes port \texttt{9113}. In this deployment it is also reachable through the \texttt{NodePort} \texttt{30113}, which was useful for validation.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{task2.png}
+  \caption{Exporter deployment validation, including the \texttt{promexporter} service and access through its exposed port.}
+\end{figure}
+
+\section{Task 3 - Prometheus Deployment and Scraping}
+
+Prometheus was deployed with Helm in a dedicated namespace named \texttt{monitoring}.
+
+\begin{verbatim}
+kubectl create namespace monitoring
+helm upgrade --install prometheus \
+  oci://ghcr.io/prometheus-community/charts/prometheus \
+  -f prometheus/values.yaml \
+  -n monitoring \
+  --create-namespace
+\end{verbatim}
+
+The configuration file \path{prometheus/values.yaml} was used to disable components not needed for this homework and to add the nginx prometheus exporter as an extra scrape target:
+
+\begin{verbatim}
+promexporter.default.svc.cluster.local:9113
+\end{verbatim}
+
+Prometheus was accessed through:
+
+\begin{verbatim}
+kubectl port-forward --address 0.0.0.0 \
+  service/prometheus-server 23456:80 -n monitoring
+\end{verbatim}
+
+In the Prometheus UI, the \texttt{/targets} page confirmed that the custom \texttt{nginx-exporter} target was in \texttt{UP} state.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{task3.png}
+  \caption{Prometheus target page showing the \texttt{nginx-exporter} scrape target in \texttt{UP} state.}
+\end{figure}
+
+Additionally, querying metrics such as \texttt{nginx\_connections\_accepted} in the Graph tab confirmed that the values changed when requests were sent to the Nginx service.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{task1-nginx-connections-accepted.png}
+  \caption{Prometheus query page showing the \texttt{nginx\_connections\_accepted} graph.}
+\end{figure}
+
+\section{Task 4 - Grafana Deployment and Dashboard}
+
+Grafana was deployed with Helm in the same \texttt{monitoring} namespace:
+
+\begin{verbatim}
+helm repo add grafana-community https://grafana.github.io/helm-charts
+helm repo update
+helm upgrade --install grafana grafana-community/grafana -n monitoring
+\end{verbatim}
+
+The admin password was retrieved with:
+
+\begin{verbatim}
+kubectl get secret --namespace monitoring grafana \
+  -o jsonpath="{.data.admin-password}" | base64 --decode ; echo
+\end{verbatim}
+
+Grafana was accessed through:
+
+\begin{verbatim}
+kubectl port-forward --address 0.0.0.0 \
+  service/grafana 23457:80 -n monitoring
+\end{verbatim}
+
+Inside Grafana, I added a Prometheus data source using the internal URL
+\path{http://prometheus-server} and imported the Nginx dashboard provided by
+the \texttt{nginx-prometheus-exporter} project.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{task4.png}
+  \caption{Grafana dashboard under normal, low-load conditions.}
+\end{figure}
+
+\section{Task 5 - High Load / DoS Test and Conclusions}
+
+To compare the system behavior under light load and heavy load, traffic was generated against the Nginx service and the effect was observed in Grafana.
+
+The dashboard in Figure 4 shows the normal state of the system. The graphs indicate very low QPS, a low number of accepted and processed connections, and a stable number of active connections. This is the expected baseline when the web server is mostly idle.
+
+During the high-load test, the dashboard changed significantly, as shown in Figure 5. The most visible effects were:
+
+\begin{itemize}
+  \item a sharp increase in \texttt{Accepted Connections};
+  \item a matching increase in \texttt{Processed Connections};
+  \item a large spike in \texttt{Active Connections};
+  \item a strong increase in \texttt{Waiting Connections};
+  \item a visible increase in QPS.
+\end{itemize}
+
+These changes show that the monitoring stack is working correctly: Prometheus collects the exporter metrics, and Grafana makes the traffic spike easy to observe. From an operational perspective, the dashboard is useful because it quickly shows when the server stops behaving like it does during normal traffic. A strong rise in active and waiting connections can be a good early indicator of overload or denial-of-service-like behavior.
+
+After the attack stops, the expected behavior is that the graphs gradually return toward the baseline values from Figure 4. This recovery view is useful because it shows whether the server remains saturated or returns to normal operation.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{task5.png}
+  \caption{Grafana dashboard during the high-load test, showing clear spikes in connection-related metrics and QPS.}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{task5-attack-recovery.png}
+  \caption{Grafana dashboard after the attack, returning to normal load conditions.}
+\end{figure}
+
+\section{Task 6 - Bonus: Security Improvements}
+
+For this stack, several security-related improvements should be added if it were to be used beyond a laboratory setup:
+
+\begin{description}
+  \item[Rate Limiting \& Connection Restrictions for the nginx web server:] 
+  As demonstrated by the slowhttptest DoS attack, the server is highly vulnerable to connection-pool exhaustion. I would implement \texttt{limit\_req} and \texttt{limit\_conn} directives in the Nginx configuration to restrict the number of connections and requests per IP address, ensuring compute resources remain available for legitimate traffic. Additionally configure known malicious paths to immediately be rejected by nginx, such as \texttt{/.env} or deeply nested paths.
+
+  \item[Not exposing the metrics endpoint as a node port:] 
+  We would not want the metrics endpoint to be reachable from outside the cluster, as it exposes metrics that could pose a risk if they are made public.
+
+  \item[Adding fail2ban in order to prevent bots scraping the server:] 
+  Add fail2ban in order to ban the IPs of bots that try and scrape the server, and also create a file of known malicious ips that can be updated via a python script that runs as a cronjob, taking the list from a vendor like VirusTotal.
+
+  \item[Add letsencrypt to generate a certificate and force only https connections via the nginx conf:] 
+  Force only HTTPS encrypted traffic.
+
+  \item[Improve monitoring and alerting:] 
+  Setup email alerts from grafana to trigger if certain thresholds are reached.
+
+  \item[Kubernetes Infrastructure Layer:] 
+  To prevent a compromised or overwhelmed pod from crashing the entire Node, strict CPU and Memory limits/requests must be defined in the Deployment manifests for all three services. Additionally grafana admin secrets shouldn't be stored in plain text in the deployment yaml, but should be stored as Kubernetes secret objects and integrated with a secret manager like Vault.
+
+  \item[Network Layer:] 
+  Currently all the pods in the cluster can communicate with each other. Network policies should be implemented, based on the principle of least privilege, for example Prometheus should only be allowed to scrape the nginx prometheus exporter, and Grafana to only query Prometheus. Finally, while the nginx web service should be exposed to the internet, as we want users to reach our site, the grafana ui should be restricted to only certain IPs, such that we can access it only via VPN.
+\end{description}
+
+\section{How to Reproduce the Infrastructure}
+
+The solution can be reproduced on the same laboratory environment with the following steps:
+
+\begin{enumerate}
+  \item Start the homework VMs and connect to \texttt{lab-kubernetes}.
+  \item Create a single-node \texttt{kind} cluster.
+  \item Apply the manifests from \path{nginx-deployment/}.
+  \item Apply the manifests from \path{nginx-prometheus-exporter/}.
+  \item Create the \texttt{monitoring} namespace.
+  \item Install Prometheus with \path{prometheus/values.yaml}.
+  \item Install Grafana in the same namespace.
+  \item Configure the Grafana data source to \texttt{http://prometheus-server}.
+  \item Import the Nginx dashboard.
+\end{enumerate}
+
+The exact commands used are:
+
+\begin{verbatim}
+kind create cluster
+
+kubectl apply -f nginx-deployment/nginx-html.yaml
+kubectl apply -f nginx-deployment/nginx-config.yaml
+kubectl apply -f nginx-deployment/nginx-deployment.yaml
+kubectl apply -f nginx-deployment/nginx-service.yaml
+
+kubectl apply -f \
+  nginx-prometheus-exporter/nginx-prometheus-exporter-deployment.yaml
+kubectl apply -f \
+  nginx-prometheus-exporter/nginx-prometheus-exporter-service.yaml
+
+kubectl create namespace monitoring
+
+helm upgrade --install prometheus \
+  oci://ghcr.io/prometheus-community/charts/prometheus \
+  -f prometheus/values.yaml \
+  -n monitoring \
+  --create-namespace
+
+helm repo add grafana-community https://grafana.github.io/helm-charts
+helm repo update
+helm upgrade --install grafana grafana-community/grafana -n monitoring
+\end{verbatim}
+
+\section{How to Test the Infrastructure}
+
+The deployment can be tested in a direct and repeatable way:
+
+\begin{enumerate}
+  \item Check that the Kubernetes services exist with \texttt{kubectl get svc}.
+  \item Validate the Nginx page with \texttt{curl http://<kind-node-ip>:30080}.
+  \item Validate the raw Nginx metrics with \texttt{curl http://<kind-node-ip>:30088/metrics}.
+  \item Validate the exporter service with \texttt{curl http://<kind-node-ip>:30113}.
+  \item Open Prometheus and verify in \texttt{/targets} that \texttt{nginx-exporter} is \texttt{UP}.
+  \item Query \texttt{nginx\_connections\_accepted} in Prometheus and generate traffic to see the metric change.
+  \item Open Grafana and confirm that the imported dashboard receives data.
+  \item Generate a burst of traffic and observe the change in the dashboard.
+\end{enumerate}
+
+We ran some Denial-of-Service (DoS) attacks against the nginx web server using slowhttptest tool:
+
+\begin{verbatim}
+slowhttptest -c 1000 -X -g -o slowread_stats -r 200 -w 512 -y 1024 -n 5 -z 32 -k 3 
+-u http://192.168.100.51:23457 -p 3
+\end{verbatim}
+
+\section{Conclusion}
+
+The homework requirements were covered by deploying an Nginx service, exporting its metrics in Prometheus format, scraping them with Prometheus, and visualizing them in Grafana. The screenshots confirm that each stage of the setup works and that the monitoring stack makes the effect of heavy traffic visible. The same infrastructure can be reproduced from the submitted manifests and tested using the command sequence documented in this report.
+
+\end{document}

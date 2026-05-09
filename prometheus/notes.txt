@@ -1,0 +1,3 @@
+helm install prometheus oci://ghcr.io/prometheus-community/charts/prometheus -f values.yaml -n monitoring
+helm upgrade prometheus oci://ghcr.io/prometheus-community/charts/prometheus -f values.yaml -n monitoring
+kubectl port-forward --address 0.0.0.0 service/prometheus-server 23456:80 -n monitoring

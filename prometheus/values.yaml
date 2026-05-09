@@ -1,0 +1,16 @@
+alertmanager:
+  enabled: false
+
+kube-state-metrics:
+  enabled: false
+
+prometheus-node-exporter:
+  enabled: false
+
+prometheus-pushgateway:
+  enabled: false
+
+extraScrapeConfigs: |
+  - job_name: 'nginx-exporter'
+    static_configs:
+      - targets: ['promexporter.default.svc.cluster.local:9113']
